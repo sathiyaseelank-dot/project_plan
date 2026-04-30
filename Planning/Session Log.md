@@ -1,0 +1,564 @@
+---
+type: planning
+status: active
+tags:
+  - session-log
+  - history
+---
+
+# Session Log
+
+Most recent first. Every agent appends an entry after their session.
+
+---
+
+## 2026-04-22 — Claude Code (Sonnet 4.6) — M1 Sprint 5 (Hard Delete Fix)
+
+**Member:** M1 (Frontend)
+**Branch:** `sprint5-member1`
+
+**What was done:**
+- Changed `SoftDelete` in `controller/internal/resource/store.go` from `UPDATE ... SET deleted_at` to `DELETE FROM resources` — hard delete so the `(shield_id, name)` unique constraint is immediately freed and the same name can be reused right after deletion
+
+**Key decisions:**
+- Hard delete is correct here — soft delete was causing duplicate key errors when recreating a resource with the same name; since nftables state is managed by Shield heartbeat acks (not by the DB row), hard delete is safe
+
+**What's next:**
+- Full integration test: create → protect → unprotect → delete → recreate with same name
+
+---
+
+## 2026-04-17 — Claude Code (Opus 4) — M1 Phase 4
+
+**Member:** M1 (Frontend)
+**Phase:** Phase 4 — RemoteNetworks NetworkHealth + Shield Count — **DONE**
+**Branch:** `sprint-4-m1`
+
+**What was done:**
+- Extended `GetRemoteNetworks` query with `networkHealth` and `shields { id, status }` fields; re-ran `npm run codegen`
+- `RemoteNetworks.tsx`: added `healthConfig` map (Online/Degraded/Offline dot + label classes); rendered pulsing health dot + label inside each card's name column
+- Updated count line to spec format: `"X / Y connectors active · Z shields active"` (active counts derived by filtering on `ConnectorStatus.Active` / `ShieldStatus.Active`)
+- Tightened delete-button guard: now shown only when **both** `connectorCount === 0` AND `shieldCount === 0` (previously only connectors), preventing 4xx when shields exist
+- Sidebar: confirmed Phase 1 link in place (`Shield` icon → `/remote-networks`). Per-route contextual target deferred (see decisions)
+- `cd admin && npm run build` → 0 errors
+
+**Key decisions:**
+- **Sidebar stays global-static** — making it route-aware (useLocation + param parse) is unnecessary complexity for Sprint 4; per-network drill-through already happens through RemoteNetworks card click. Same call as Phase 1.
+- **Delete guard now also checks shields** — matches the server-side constraint that a network can't be deleted while resources exist. Previously only blocked on connectors; Phase 4 adds shield coverage to prevent a UX trap.
+- Used Tailwind `animate-pulse` for the health dot. Degrades gracefully to solid if class unavailable.
+
+**What's next:**
+- Commit + push `sprint-4-m1`; open PR to main
+- Sprint 4 frontend now complete (per phase-4 `unlocks` field)
+---
+
+## 2026-04-22 — Claude Code (Sonnet 4.6) — M1 Sprint 5 (Edit Resource + Store Fix)
+
+**Member:** M1 (Frontend)
+**Branch:** `sprint5-member1`
+
+**What was done:**
+- Pulled latest `origin/main` twice — picked up M4 Shield nftables work and Cargo.toml bumps
+- Fixed `AutoMatchShield` in `controller/internal/resource/store.go` — removed invalid `AND deleted_at IS NULL` on the `shields` table (shields have no such column; filtered by `status NOT IN ('revoked','deleted')` instead)
+- Added three-dot (`MoreHorizontal`) Actions dropdown to Resources table — replaced inline buttons with a `DropdownMenu` per row; options: Edit, Protect, Unprotect, Delete (with separator + red style); spinner shown for in-progress states
+- Renamed last column header from empty string to `"Actions"`
+- Created `admin/src/components/EditResourceModal.tsx` — pre-populated form with Remote Network, Name, Description, Protocol, Port From/To; calls `updateResource` mutation
+- Added `UpdateResourceInput` + `updateResource` mutation to `controller/graph/resource.graphqls`
+- Added `UpdateResource` mutation to `admin/src/graphql/mutations.graphql`
+- Re-ran `make gqlgen` → gqlgen generated stub resolver; re-ran `npm run codegen` → TS types updated
+- Implemented `resource.Update()` in `store.go` — dynamic SET clause (only non-nil fields written), returns updated row
+- Implemented `UpdateResource` resolver in `resource.resolvers.go` — wired to `resource.Update()` with tenant context
+- Updated `Phase1-Resources-Page.md` with full record of what was built and M3 action note
+- `cd admin && npm run build` and `cd controller && go build ./...` both pass
+
+**Key decisions:**
+- Edit allowed on all non-deleted resources (not just `pending`) — more flexible for name/description changes
+- `Update()` uses dynamic SET via `strings.Builder` — only non-nil fields written, safe for partial updates
+- Host IP intentionally excluded from editable fields — it's tied to shield auto-match and cannot change safely
+
+**What's next:**
+- Integration test Edit modal end-to-end once controller is running
+- M4 nftables `failed to apply resource_protect chain` error needs fix — table `inet zecurity` may not exist on shield restart; M4 should add `add table inet zecurity` guard before chain flush in `resources.rs`
+
+---
+
+## 2026-04-22 — Claude Code (Sonnet 4.6) — M4 Sprint 5 Phase D (Resources + Heartbeat Ack)
+
+**Member:** M4 (Rust — Shield)
+**Phases:** Phase D (M4-D1 → M4-D4) — **DONE**
+
+**What was done:**
+- Created `shield/src/resources.rs` — `ActiveResource`, `SharedResourceState`, `validate_host`, `check_port`, `apply_nftables` (flush + atomic rebuild of `chain resource_protect` via nftables crate), `run_health_check_loop` (30s ticker, replaces acks per resource_id, no duplicates)
+- Modified `shield/src/config.rs` — added `resource_check_interval_secs: u64` (default 30) with figment serde default
+- Modified `shield/src/main.rs` — registered `mod resources`, created `Arc<SharedResourceState>`, spawned health check loop, wired `resource_state` into `heartbeat::run`
+- Modified `shield/src/heartbeat.rs` — added `Arc<SharedResourceState>` param to `run`; drains pending acks into `HeartbeatRequest.resource_acks` each tick; processes `HeartbeatResponse.resources` via `handle_apply` / `handle_remove`; `handle_apply` validates host, upserts active list, rebuilds nftables, pushes `protecting` ack; `handle_remove` drops from active list, rebuilds nftables, pushes `removed` ack; `push_ack` replaces existing ack for same resource_id
+- `cargo build --manifest-path shield/Cargo.toml` passes (warnings only, all pre-existing)
+- Checked M4-D1 → M4-D4 in `Sprint5/path.md`; set Phase 1 and Phase 2 status to `done`
+
+**Key decisions:**
+- Used `nftables` crate (already a dependency from `network.rs`) instead of shelling out — consistent with existing code, typed rule construction, no string injection risk
+- `resource_protect` chain at priority 10 (after `input` at priority 0) — lo and connector traffic already accepted by input chain before resource_protect fires; LAN traffic falls through to the drop rules
+- Port range expressed as `Expression::Range` for multi-port, `Expression::Number` for single-port
+- "apply" action upserts (replace-if-present) so re-delivered instructions are idempotent
+- Phase 1 build gate achieved by adding `resource_acks: vec![]` placeholder to heartbeat.rs, replaced by real drain logic in Phase 2
+
+**What's next:**
+- M4 Sprint 5 work is complete — integration testing once M1 frontend and M3 connector relay are also merged
+- Run full integration checklist from `Sprint5/path.md` once all phases land
+
+---
+
+## 2026-04-17 — Kiro — Member 4 (Sprint 4 Phases 1–3)
+
+**What was done:**
+- Pulled latest `origin/main` — picked up M2 (shield proto + service), M3 (DB schema + GraphQL resolvers + Goodbye RPC), M1 (Shields page + GraphQL ops + codegen)
+- Merged `origin/main` into `member_4` branch (resolved session log conflict)
+- **Phase 1 (Crate Scaffold)** — created `shield/Cargo.toml`, `shield/build.rs`, `shield/Cross.toml`, `shield/Dockerfile`, `shield/src/main.rs` stub; `cargo build` passes
+- **Phase 2 (Core Modules)** — created `shield/src/appmeta.rs`, `config.rs`, `crypto.rs`, `tls.rs`, `util.rs`, `types.rs`; full `main.rs` startup flow with SIGTERM handler; `cargo build` passes
+- **Phase 3 (Enrollment)** — created `shield/src/enrollment.rs` (12-step flow: JWT parse → CA fetch → fingerprint verify → keygen → CSR → gRPC Enroll → save certs + state.json → config cleanup); wired into `main.rs`; `cargo build` passes
+- Marked M4-G1–G4, M4-H1–H6, M4-I1 ✅ in `path.md`; set Phase 1/2/3 status to `done`
+- Added `shield/target/` to `.gitignore`; removed build cache from tracking
+
+**Key decisions:**
+- `ShieldState` moved to `types.rs` (not `main.rs`) to avoid circular imports between `main.rs` and `enrollment.rs`
+- `time` crate added to `Cargo.toml` with `formatting + macros` features for RFC 3339 timestamps
+- `tonic_prost_build::configure()` used in `build.rs` — matches the tonic-prost split in this project
+- Enrollment uses plain HTTP for CA fetch + fingerprint verification for MITM detection (same pattern as connector)
+- `network::setup()` stubbed with a warning — Phase K will implement it
+
+**What's next:**
+- Phase J: `heartbeat.rs` + `renewal.rs` (mTLS heartbeat loop to connector :9091)
+- Phase K: `network.rs` (zecurity0 TUN interface + nftables)
+- Phase L: `updater.rs` + systemd units + install script
+- Phase M: CI workflow + `connector/src/main.rs` wiring
+
+---
+
+## 2026-04-17 — Claude Code (Sonnet 4.6) — M3 Phases 2–4
+
+**What was done:**
+- **Phase 2 — GraphQL Resolvers:**
+  - Added `shield.graphqls` to `gqlgen.yml` and ran codegen — generated `Shield`, `ShieldToken`, `NetworkHealth` types
+  - Added `Service` interface to `internal/shield/config.go`
+  - Added `ShieldSvc shield.Service` to `Resolver` struct
+  - Implemented `GenerateShieldToken`, `RevokeShield`, `DeleteShield` mutations + `Shields`, `Shield` queries in `shield.resolvers.go`
+  - Added `scanShield`, `loadShields`, `computeNetworkHealth` helpers to `helpers.go`
+  - `RemoteNetworks` and `RemoteNetwork` now populate `NetworkHealth` and `Shields` inline
+  - Fixed `connector/src/heartbeat.rs`: added `shields: vec![]` to `HeartbeatRequest`
+- **Phase 3 — Connector Goodbye RPC:** Created `controller/internal/connector/goodbye.go`
+- **Phase 4 — Connector Heartbeat Shield Processing:** Modified `heartbeat.go` to process `req.Shields`
+
+**Key decisions:**
+- `NetworkHealth` and `Shields` are direct struct fields populated inline during queries
+- Merge conflict in `shield.resolvers.go` resolved by keeping full implementation over M2's codegen panic stubs
+
+**What's next:**
+- Phase 5 (`connector/src/agent_server.rs`) — waiting on M4 to confirm `ShieldServer::new()` API signature
+
+---
+
+## 2026-04-17 — Kiro — Member 4
+
+---
+
+## 2026-04-17 — Codex (GPT-5) — M3 Phase 1
+
+**What was done:**
+- Created `controller/migrations/003_shield_schema.sql` with the `shields` table and Sprint 4 indexes
+- Added `controller/graph/shield.graphqls` with `Shield`, `ShieldStatus`, `ShieldToken`, and Shield query/mutation schema
+- Updated `controller/graph/connector.graphqls` with `NetworkHealth` plus `networkHealth` and `shields` on `RemoteNetwork`
+- Marked M3 Day 1 items complete in `Sprint4/path.md` and set the Phase 1 task note status to `done`
+
+**Key decisions:**
+- Kept `interface_addr` unique per tenant via a partial unique index so unassigned shields can coexist until enrollment
+- Left Shield data modeled in GraphQL at the schema layer first; resolver implementation stays in M3 Phase 2
+
+**What's next:**
+- Wait for M2 `token.go` support so `GenerateShieldToken` can call into the Shield service
+- Then implement M3 Phase 2 resolvers in `controller/graph/resolvers/shield.resolvers.go` and `connector.resolvers.go`
+
+---
+
+## 2026-04-17 — Claude Code (Opus 4) — M1 Sprint 4 Phase 1
+
+**Member:** M1 (Frontend)
+**Phase:** Phase 1 — Layout & Routing Scaffold — **DONE**
+**Branch / commit:** `sprint-4-m1` @ `deb908d` (pushed to origin)
+
+**What was done:**
+- Created new branch `sprint-4-m1` off `main`
+- Scaffolded `admin/src/pages/Shields.tsx` — breadcrumb, header, "Add Shield" placeholder button, 4-row skeleton loading state, empty state with CTA, full row/table layout ready for data, status config matching spec colors (PENDING gray / ACTIVE emerald / DISCONNECTED amber / REVOKED red)
+- Added route `/remote-networks/:id/shields` in `admin/src/App.tsx`
+- Added "Shields" nav entry in `admin/src/components/layout/Sidebar.tsx` under Infrastructure → Connectors (points to `/remote-networks` — sidebar has no per-network context; deep-link comes in Phase 4)
+- Build check: `cd admin && npm run build` — 0 new errors from Phase 1 changes (4 pre-existing `ConnectorDetail.tsx` errors for missing `publicIp`/`certNotAfter`/`createdAt` fields on `GetConnector` query are unrelated to M1 Phase 1 — flag to M3 as a separate task)
+
+**Decisions:**
+- Sidebar "Shields" target is `/remote-networks` (not `/shields`) because there's no AllShields global page in Sprint 4 scope. Matches the existing sidebar ergonomics (user picks network → deep-links).
+- Kept `showInstall` state as a placeholder (`const [, setShowInstall] = useState(false)`) so the "Add Shield" button click still does *something* — full `InstallCommandModal` wiring is Phase 3 scope.
+
+**What's next:**
+- M1 Phase 2 blocked on Day 1 deliverables from M2 + M3 (shield.proto + connector.proto changes + graph schemas) followed by `buf generate`, `go generate ./graph/...`, and `cd admin && npm run codegen`.
+- M1 Phase 4 (RemoteNetworks NetworkHealth + sidebar/per-network Shields link) can proceed in parallel with Phase 3 once codegen has run.
+- Open a PR `sprint-4-m1 → main` when ready for review.
+
+**Unresolved follow-up:**
+- Pre-existing `ConnectorDetail.tsx` type errors — owner likely M3 (GraphQL schema) or previous M1 work. Separate issue.
+
+---
+## 2026-04-16 — Claude Code (Sonnet 4.6) — Sprint 4 Planning
+
+**What was done:**
+- Deep-read `sprint4-shield-plan.md` (full 1700-line spec)
+- Created `.zecurity-obs/Sprint4/` folder with complete execution documentation:
+  - `path.md` — master dependency map, conflict zones, ordered checklist with checkboxes, dependency graph
+  - `Member1-Frontend/` — 4 phase files (Layout, GraphQL ops, Shields page, RemoteNetworks+Sidebar)
+  - `Member2-Go-Proto-Shield/` — 4 phase files (Proto+appmeta Day1, Shield package, PKI, Main wiring)
+  - `Member3-Go-DB-GraphQL/` — 5 phase files (DB+Schema Day1, Resolvers, Goodbye RPC, Heartbeat, AgentServer Rust)
+  - `Member4-Rust-Shield-CI/` — 7 phase files (Crate scaffold, Core modules, Enrollment, Heartbeat+Renewal, Network, Updater+Systemd, CI+Connector main)
+- Created `Services/Shield.md` — full service documentation (module map, startup flow, SPIFFE identity, state files, config)
+- Updated `Planning/Roadmap.md` — added Sprint 4 section with team split + decisions, future sprints table
+- Updated `Home.md` — added Shield service, Sprint 4 navigation links, updated system diagrams
+- Updated `agent.md` — Shield added to project overview, Sprint 4 quick rules, new build commands, updated proto section
+
+**Key decisions:**
+- `path.md` is the team's single source of truth for execution order — agents must check it before touching any file
+- Phase files use frontmatter `depends_on`/`unlocks` for machine-readable dependency tracking
+- Conflict zone table in `path.md` prevents simultaneous edits to shared files
+- Day 1 items (M2 proto + M3 DB/GraphQL schema) must land before anyone fans out — documented as critical
+- Agreed with spec: Shield heartbeats to Connector :9091 only, never directly to Controller
+
+**What's next:**
+- M2 should start Phase 1 (proto/shield/v1/shield.proto + connector.proto modifications + appmeta) — this is the Day 1 unblocking commit
+- M3 should start Phase 1 in parallel (003_shield_schema.sql + graph/shield.graphqls + connector.graphqls)
+- Once both Day 1 commits land: run `buf generate` + `go generate ./graph/...` + `npm run codegen`
+- M1 can start Phase 1 (layout/routing scaffold) immediately — no backend dependency
+- M4 can start Phase 1 (crate scaffold) immediately after proto lands
+- Phase 6 end-to-end renewal test should be run before Sprint 4 merges
+
+---
+
+## 2026-04-16 — Claude Code (Sonnet 4.6)
+
+**What was done:**
+- Reviewed cert renewal implementation (Phases 1–5) done by external model
+- Found 4 bugs: duplicate gRPC registration, CSR-vs-PKIX mismatch, PEM-passed-as-DER, empty CA chain in renewal response
+- Fixed all 4 bugs:
+  - Moved `RenewCert` handler to `EnrollmentHandler` (single gRPC registration)
+  - Changed Go PKI to parse CSR from connector instead of PKIX public key (adds proof-of-possession)
+  - Fixed `parse_cert_not_after` to decode PEM → base64 → DER before parsing
+  - Fixed `RenewConnectorCert` to return full CA chain; `RenewCert` handler now calls `loadCACerts()`
+  - Added mTLS channel rebuild after renewal in `heartbeat.rs`
+- Built and released `connector-v0.2.0` via GitHub Actions workflow
+- Set up Obsidian vault (`.zecurity-obs/`) with full maintenance structure
+
+**Key decisions:**
+- Used CSR (not raw PKIX public key) for renewal — self-signed CSR proves key possession, simpler Rust side, one less dependency
+- `RenewCert` handler stays on `EnrollmentHandler` (not a separate struct) — one gRPC registration is a hard requirement
+- Vault mirrors p2p-network structure: Services/ (not Modules/), same Planning/ + Architecture/ layout
+
+**What's next:**
+- Phase 6 end-to-end renewal test with `CONNECTOR_CERT_TTL=3m CONNECTOR_RENEWAL_WINDOW=2m`
+- After test passes: reset TTLs to production values, tag `connector-v0.3.0` (or patch release)
+- Sprint 4: traffic proxying (WireGuard / tun)
+
+---
+
+## 2026-04-16 — Kiro (Lead Session)
+
+**What was done:**
+- Diagnosed CI failure: `cross` was running from `connector/` subdirectory, so the Docker container couldn't access `../proto/` outside that directory
+- Migrated proto to repo root: `proto/connector/v1/connector.proto` (single source of truth)
+- Moved `buf.yaml` + `buf.gen.yaml` to repo root; updated `buf.yaml` with `roots: [proto]`
+- Updated `connector/build.rs` to reference `../proto/connector/v1/connector.proto`
+- Fixed CI workflow: removed `working-directory: connector`, added `--manifest-path connector/Cargo.toml` so cross mounts full repo
+- Reverted `Cross.toml` GHCR custom image references (images never existed) back to `pre-build` apt-get
+- Fixed `Makefile` `generate-proto` target: `cd controller && buf generate` → `buf generate` (from repo root)
+- Updated `agent.md` proto conventions to reflect new repo-root proto location
+- Released `connector-v0.3.0` (re-tagged twice to pick up fixes)
+
+**Key decisions:**
+- Repo-root `proto/` is the correct structure for multi-language monorepos — no service "owns" the contract
+- `--manifest-path` over `working-directory` for cross: ensures full repo is mounted in the Docker container
+- `pre-build` apt-get in `Cross.toml` is sufficient; custom GHCR images are unnecessary overhead unless apt-get proves consistently unreliable
+
+**What's next:**
+- Verify `connector-v0.3.0` CI build passes end-to-end
+- Phase 6 end-to-end renewal test
+- Sprint 4: traffic proxying (WireGuard / tun)
+
+---
+
+## 2026-04-16 — OpenCode (External Model)
+
+**What was done:**
+- Migrated proto from manual `protoc` to Buf CLI workflow
+- Created versioned proto: `controller/proto/connector/v1/connector.proto` with `package connector.v1`
+- Created Buf configs: `buf.yaml` (breaking: PACKAGE, lint: DEFAULT) + `buf.gen.yaml` (remote plugins)
+- Updated Go imports in 4 files: `enrollment.go`, `heartbeat.go`, `spiffe.go`, `main.go`
+- Updated Rust `build.rs` to reference `../controller/proto/connector/v1/connector.proto`
+- Fixed Rust `main.rs` to use `include_proto!("connector.v1")` (package match)
+- Added `generate-proto` target to Makefile
+- Deleted duplicate directories: `proto/connector/*.pb.go`, `github.com/`
+- Cleaned up duplicate generated files in `gen/go/proto/connector/`
+
+**Key decisions:**
+- Used Option A: keep module as `github.com/yourorg/ztna/controller` (not repo-level) — current architecture stability
+- Used `paths=source_relative` — generates to `gen/go/proto/connector/v1/` (mirrors source structure)
+- go_package = `github.com/yourorg/ztna/controller/gen/go/proto/connector/v1;connectorv1`
+- Import path: `github.com/yourorg/ztna/controller/gen/go/proto/connector/v1`
+
+**What's next:**
+- Verify builds pass manually
+- Test Phase 6 renewal flow
+- Update agent.md proto conventions if needed
+
+---
+
+## Template for Future Sessions
+
+```markdown
+## YYYY-MM-DD — [Agent Name]
+
+**What was done:**
+- bullet points of changes made
+
+**Key decisions:**
+- architectural choices and why
+
+**What's next:**
+- what the next session should pick up
+```
+
+## 2026-04-17 — Codex (M3 Phase 5)
+
+**What was done:**
+- Completed Sprint 4 M2 Phase 1 Day 1 unblockers
+- Created `proto/shield/v1/shield.proto` with `ShieldService` and all enrollment, heartbeat, renewal, and goodbye messages
+- Updated `proto/connector/v1/connector.proto` with `Goodbye`, `GoodbyeRequest`, `GoodbyeResponse`, `ShieldHealth`, and `HeartbeatRequest.shields = 5`
+- Added Shield SPIFFE and networking constants plus `ShieldSPIFFEID()` in `controller/internal/appmeta/identity.go`
+- Ran `buf generate` from repo root and verified `controller/gen/go/proto/shield/v1/` plus updated connector stubs
+- Ran `cd controller && go build ./...` successfully
+- Marked M2 Day 1 items and the team `buf generate` step done in `Sprint4/path.md`
+
+**Key decisions:**
+- Kept existing connector proto field numbers unchanged and assigned the new repeated `shields` field to `HeartbeatRequest = 5`
+- Used the repo's actual Go module path (`github.com/yourorg/ztna/controller/...`) for the new shield proto `go_package` so generated imports stay consistent with the existing controller module
+
+**What's next:**
+- Coordinate with M3 on `controller/migrations/003_shield_schema.sql`
+- Start M2 shield service implementation under `controller/internal/shield/`
+- Watch the dependency mismatch between `path.md` and `Phase2-Shield-Package.md` about whether the DB migration is required before all of Phase 2 or only the DB-backed parts
+
+---
+
+## 2026-04-17 — Codex
+
+**What was done:**
+- Completed Sprint 4 M1 Phase 2 GraphQL operations and codegen verification
+- Confirmed Shield mutations were added in `admin/src/graphql/mutations.graphql`
+- Confirmed the `GetShields` query was added in `admin/src/graphql/queries.graphql`
+- Confirmed generated GraphQL artifacts exist under `admin/src/generated/`, including `ShieldStatus` and the Shield document nodes
+- Marked `M1-N6` done in `Sprint4/path.md`
+- Marked `Phase2-GraphQL-Operations.md` status as `done`
+
+**Key decisions:**
+- Treated Phase 2 as complete based on the repo's actual GraphQL codegen output, which generates typed document nodes rather than Apollo `use*` hooks
+- Kept sprint tracking aligned with the verified build-check outcome instead of the older wording in the phase checklist
+
+**What's next:**
+- Continue with M1 Phase 3 to wire `Shields.tsx` to generated Shield queries and mutations
+- Use the generated `GetShieldsDocument` and related mutation documents in the page implementation
+
+## 2026-04-17 — Codex
+
+**What was done:**
+- Pulled latest `main`, including M3 Day 1 schema and GraphQL updates
+- Implemented `controller/internal/shield/` Phase 2 package: `config.go`, `token.go`, `enrollment.go`, `heartbeat.go`, and `spiffe.go`
+- Added `shield.NewService(...)` with Redis, DB, and PKI dependencies plus ShieldService interface compliance
+- Implemented shield enrollment JWT generation and verification, Redis JTI burn, connector selection, interface address assignment from `100.64.0.0/10`, and the Enroll gRPC handler
+- Implemented shield disconnect watcher logic for stale ACTIVE shields
+- Added PKI `SignShieldCert` and `RenewShieldCert` support in `controller/internal/pki/`
+- Ran `cd controller && go build ./...` successfully
+- Marked M2 Phase 2 and Phase 3 done in Sprint 4 tracking docs
+
+**Key decisions:**
+- Derived `connector_addr` from the selected connector's `public_ip` with port `9091`, since Sprint 4 expects Shield post-enrollment traffic to target Connector `:9091` and the schema does not have a dedicated connector address column
+- Kept shield cert issuance parallel to connector cert issuance instead of mutating existing connector PKI methods
+- Reused the controller's intermediate CA fingerprint flow already used by connector enrollment
+
+**What's next:**
+- Wire Shield config and service registration into `controller/cmd/server/main.go`
+- Add Shield env vars to `controller/.env` and `.env.example`
+- Coordinate with M3/M1 on the remaining team `go generate ./graph/...` step when GraphQL codegen is needed
+
+---
+
+## 2026-04-17 — Codex (M1 Phase 3)
+
+**What was done:**
+- Completed Sprint 4 M1 Phase 3 Shields page implementation
+- Replaced the `Shields.tsx` stub with live GraphQL-backed Shield data, 30-second polling, empty/loading states, and revoke/delete actions
+- Extended `InstallCommandModal` to support a Shield variant for the Add Shield flow
+- Fixed the unrelated frontend query/type mismatch by expanding `GetRemoteNetworks` connector fields and regenerated frontend GraphQL artifacts
+- Verified `cd admin && npm run codegen` and `cd admin && npm run build` pass
+- Marked `M1-N1` done in `Sprint4/path.md`
+- Marked `Phase3-Shields-Page.md` status as `done`
+
+**Key decisions:**
+- Used the repo's actual Apollo pattern with generated `*Document` nodes plus `useQuery` and `useMutation`, instead of the phase note's outdated generated-hook wording
+- Reused and extended the shared install modal instead of creating a second Shield-specific modal component
+- Kept `Via Connector` rendering as truncated `connectorId`, since the current Shield query does not expose connector name
+
+**What's next:**
+- Continue with M1 Phase 4 to add `networkHealth` and shield counts on `RemoteNetworks.tsx`
+- Decide whether to mark any additional M1-N items complete after reviewing exact scope against Phase 4
+
+---
+
+## 2026-04-17 — Codex (M2 Phase 4)
+
+**What was done:**
+- Implemented M2 Phase 4 controller wiring for Shield support
+- Added Shield config loading in `controller/cmd/server/main.go`
+- Instantiated `shield.NewService(...)` with DB, PKI, and Redis dependencies
+- Registered `ShieldServiceServer` on the controller gRPC server alongside `ConnectorService`
+- Started the Shield disconnect watcher goroutine from `main.go`
+- Added Shield env vars to `controller/.env` and `controller/.env.example`
+- Ran `cd controller && go build ./...` successfully
+- Marked M2 Phase 4 done in Sprint 4 tracking docs
+
+**Key decisions:**
+- Reused the existing shared Redis client for Shield enrollment JTI storage instead of introducing a second client path
+- Registered Shield on the same controller gRPC listener and TLS stack as Connector, matching the Sprint 4 service model
+
+**What's next:**
+- Push the Phase 4 changes on the active branch
+- Coordinate final integration steps with M4 once Shield enrollment is exercised against a running controller
+
+## 2026-04-17 — Codex (M3 Phase 5 Started)
+
+**What was done:**
+- Started Sprint 4 M3 Phase 5 after M4 confirmed the `ShieldServer` API matches the phase spec
+- Added `connector/src/agent_server.rs` with the agreed `ShieldServer::new(...)` and `get_alive_shields()` API
+- Added ShieldService RPC handlers for `Heartbeat`, `RenewCert`, `Goodbye`, and `Enroll` returning UNIMPLEMENTED
+- Updated connector proto generation to include `proto/shield/v1/shield.proto`
+- Exposed `agent_server` and `shield_proto` modules from `connector/src/main.rs` without starting the server
+
+**Key decisions:**
+- Kept Connector `:9091` startup wiring out of scope because M4 owns `connector/src/main.rs` startup in Phase 7
+- Left the M3 Phase 5 checklist incomplete because real mTLS peer-certificate SPIFFE verification and cert-expiry renewal signaling still need to be completed
+
+**What's next:**
+- `cd connector && cargo build` now passes with warnings only
+- Complete real peer-certificate SPIFFE extraction/validation and `not_after` renewal-window logic before marking M3 Phase 5 done
+
+## 2026-04-17 — Codex
+
+**What was done:**
+- Completed Sprint 4 M3 Phase 5 `connector/src/agent_server.rs`
+- Implemented real mTLS peer certificate extraction via Tonic request `peer_certs()`
+- Parsed Shield certificate URI SAN and verified exact SPIFFE identity `spiffe://<trust_domain>/shield/<shield_id>`
+- Parsed peer certificate `not_after` and set `HeartbeatResponse.re_enroll=true` when inside the renewal window
+- Added `ShieldServer::serve(...)` helper with Connector cert/key, `workspace_ca.crt` trust root, and required Shield client auth for M4 wiring
+- Reran `cd connector && cargo build` successfully
+- Marked `M3-F1` done in `Sprint4/path.md` and Phase 5 frontmatter
+
+**Key decisions:**
+- Kept actual startup/binding out of `main.rs` beyond module exposure, because M4 owns Connector startup wiring
+- Added a callable `serve(...)` helper so M4 can start the server without reimplementing mTLS setup
+
+**What's next:**
+- M4 can wire `ShieldServer::new(...).serve(...)` into `connector/src/main.rs` and pass `get_alive_shields()` data into the Connector heartbeat flow as planned
+
+---
+
+## 2026-04-17 — Codex (M4 Phase 5)
+
+**What was done:**
+- Implemented `shield/src/network.rs` for Shield host network bootstrap
+- Added creation and reuse logic for the `zecurity0` TUN interface
+- Added interface address assignment and link-up steps for the controller-assigned Shield IP
+- Added base `inet zecurity` nftables rules allowing loopback and Connector traffic while dropping traffic entering on `zecurity0`
+- Wired `shield/src/main.rs` to include the new `network` module
+- Replaced the enrollment TODO in `shield/src/enrollment.rs` with the real best-effort `network::setup()` call
+- Ran `cargo build --manifest-path shield/Cargo.toml` successfully
+- Marked M4 Phase 5 done in Sprint 4 tracking docs
+
+**Key decisions:**
+- Kept network setup best-effort after enrollment so cert issuance and persisted state survive even if host capabilities or Linux tools are misconfigured
+- Used the native `ip` and `nft` commands for deterministic host networking behavior while keeping idempotency and validation in Rust
+- Reapplied the full nftables table declaratively on each run so restart behavior converges to one known rule set
+
+**What's next:**
+- Wait for M3 Phase 5 `connector/src/agent_server.rs` to land before starting M4 Phase 4 heartbeat/renewal
+- If M3 is still in progress, M4 Phase 6 updater/systemd/install-script work is also unblocked
+
+---
+
+## 2026-04-17 — Codex (M4 Phase 5 Refactor)
+
+**What was done:**
+- Refactored `shield/src/network.rs` to use `rtnetlink` for interface lookup, address assignment, and link-up
+- Replaced ad hoc nft rules file generation with typed `nftables` crate rule construction
+- Enabled the `tokio` feature on the `nftables` crate so the async helper API compiles in the shield binary
+- Updated Phase 5 and Shield service notes to reflect the final implementation accurately
+- Re-ran `cargo build --manifest-path shield/Cargo.toml` successfully
+
+**Key decisions:**
+- Removed the direct `ip` binary dependency from the daemon path, since the Shield should not rely on userspace ops tooling to configure `zecurity0`
+- Kept the docs honest about the current `nftables` crate: it gives typed Rust-side rule construction, but still applies rules through the system `nft` executable in this version
+- Restricted documentation changes to M4/Shield implementation notes so no other member's ownership or phase dependencies changed
+
+**What's next:**
+- Continue waiting on M3 Phase 5 before starting M4 Phase 4 heartbeat/renewal
+- Start M4 Phase 6 independently if you want to keep moving while M3 finishes `agent_server.rs`
+
+---
+
+## 2026-04-17 — Codex (M4 Phase 6)
+
+**What was done:**
+- Implemented `shield/src/updater.rs` by mirroring the connector updater for `shield-v*` releases and `/usr/local/bin/zecurity-shield`
+- Wired `shield/src/main.rs` to support `--check-update` and spawn the updater loop when `AUTO_UPDATE_ENABLED=true`
+- Added `shield/systemd/zecurity-shield.service`
+- Added `shield/systemd/zecurity-shield-update.service`
+- Added `shield/systemd/zecurity-shield-update.timer`
+- Added `shield/scripts/shield-install.sh` with OS detection, kernel check, nftables installation, and active nftables-service warning
+- Verified `cargo build --manifest-path shield/Cargo.toml` and `bash -n shield/scripts/shield-install.sh`
+- Marked M4 Phase 6 done in Sprint 4 tracking docs
+
+**Key decisions:**
+- Aligned the Shield updater flow with the existing connector pattern and standardized on `--check-update` rather than inventing a separate `--update` flag
+- Put distro-specific `nft` package installation in the install script, not the binary, so runtime assumptions stay simple for the daemon
+- Recorded the operational caveat that the current `nftables` crate still applies rules via the `nft` executable, so install-time guarantees matter
+
+**What's next:**
+- Wait for M3 Phase 5 before starting M4 Phase 4 heartbeat/renewal
+- M4 Phase 7 can start after that for connector main wiring and shield release CI
+
+---
+
+## 2026-04-18 — Claude Code (M4 Phase 4 + Phase 7)
+
+**What was done:**
+- Implemented `shield/src/heartbeat.rs` — mTLS heartbeat loop to Connector :9091 with exponential backoff, cert renewal on `re_enroll=true`, and best-effort `goodbye()` on SIGTERM
+- Implemented `shield/src/renewal.rs` — RenewCert flow via Connector proxy: reads existing key, builds CSR DER, saves renewed `shield.crt` + `workspace_ca.crt`, updates `state.json`
+- Added `SpiffeConnectorVerifier` to `shield/src/tls.rs` — custom rustls `ServerCertVerifier` that handles connector certs (clientAuth-only EKU, URI SANs) without requiring serverAuth EKU
+- Added `build_connector_channel()` to `shield/src/tls.rs` — bypasses tonic 0.14 (no `rustls_client_config()`) via `connect_with_connector()` with a custom `SpiffeConnectorService` tower service
+- Added `extract_public_key_der()` to `shield/src/crypto.rs` — mirrors connector pattern for renewal proof-of-possession
+- Wired `mod heartbeat` and `mod renewal` in `shield/src/main.rs`; spawned heartbeat task; wired `goodbye()` on shutdown
+- Created `.github/workflows/shield-release.yml` — mirrors connector CI; triggers on `shield-v*`; cross-builds amd64 + arm64 musl; uploads binaries, checksums, install script, systemd units
+- Updated `connector/src/heartbeat.rs` — `run_heartbeat` now accepts `ShieldServer`; populates `shields` field via `get_alive_shields()` so the controller sees live shields in each heartbeat
+- Updated `connector/src/main.rs` — builds controller mTLS channel, instantiates `ShieldServer::new()`, spawns Shield gRPC server on :9091, passes clone to heartbeat loop
+- Checked M4-J1, M4-J2, M4-M1, M4-M2 in Sprint4/path.md
+- Both `cargo build --manifest-path shield/Cargo.toml` and `cd connector && cargo build` pass clean
+
+**Key decisions:**
+- Used custom rustls `ServerCertVerifier` (`SpiffeConnectorVerifier`) instead of tonic's `ClientTlsConfig` because tonic 0.14 has no `rustls_client_config()` escape hatch and connector certs only have clientAuth EKU (not serverAuth), which WebPkiServerVerifier rejects
+- Skipped the pre-flight raw-TLS step (connector heartbeat pattern) because the custom verifier is embedded directly in the tonic channel — SPIFFE verification fires on every (re)connect automatically
+- Added `tower-service = "0.3"`, `hyper-util = { version = "0.1", features = ["tokio"] }`, `http = "1"` to `shield/Cargo.toml` as direct deps for the custom tower connector
+
+**What's next:**
+- M4 is fully done for Sprint 4
+- Tag `shield-v0.1.0` after PR merges to trigger the CI release workflow
+- Sprint 5: Resource discovery (RDE, per-resource nftables rules)
